@@ -7,6 +7,7 @@ import archiver, {
     type Format,
     type ProgressData,
 } from 'archiver';
+import { once } from 'events';
 import { Readable } from 'stream';
 
 class S3ArchiveStreamError extends Error {
@@ -108,6 +109,40 @@ function s3ArchiveStream(
 } {
     const archive = archiver(options?.format ?? 'zip', options?.archiverOptions ?? {});
 
+    // archiver pipes every appended stream at once (`normalizeInputSource`), so appending them all up front would
+    // request every object together: the responses fill the S3 client's socket pool and sit unread behind the entry
+    // being written, which may itself still be waiting for a socket. Each object is requested only once the one
+    // before it is written, so at most one is open at a time.
+    const closed = new AbortController();
+    archive.once('close', () => closed.abort());
+
+    async function appendS3Object(s3Client: S3Client, s3BucketName: S3BucketName, s3Key: S3Key, data: EntryData) {
+        let body: unknown;
+        try {
+            ({ Body: body } = await s3Client.send(new GetObjectCommand({ Bucket: s3BucketName, Key: s3Key })));
+        } catch (e) {
+            throw new FailedToGetS3ObjectStreamError(s3Key, e);
+        }
+        if (!(body instanceof Readable)) {
+            throw new FailedToGetS3ObjectStreamError(
+                s3Key,
+                new Error('S3 Object stream is null or not a Readable stream.'),
+            );
+        }
+
+        // A pipe doesn't pass errors on, so a body that breaks mid-download fails the archive itself
+        body.on('error', (e) => archive.destroy(new FailedToGetS3ObjectStreamError(s3Key, e)));
+        try {
+            const written = once(archive, 'entry', { signal: closed.signal });
+            archive.append(body, data);
+            await written;
+        } catch (e) {
+            // Releases the body's socket when the archive failed or closed before the body was read to the end
+            body.destroy();
+            throw e;
+        }
+    }
+
     async function appendArchiveEntries(s3Client: S3Client, archiveEntries: typeof entries) {
         // Loop through the entries
         for (const archiveEntry of archiveEntries) {
@@ -170,17 +205,13 @@ function s3ArchiveStream(
                     throw new InvalidS3KeyError(s3Key);
                 }
 
-                const s3ObjectStream = lazyS3ObjectStream(s3Client, s3BucketName, s3Key);
-                s3ObjectStream.on('error', (e) => archive.destroy(new FailedToGetS3ObjectStreamError(s3Key, e)));
-
                 // Determine which name to use in the archive,
                 // based on whether `name` is provided and if
                 // `preserveFolderStructure` is true or not.
                 const archiveEntryName =
                     name ?? (preserveFolderStructure ? s3Key : s3Key.substring(s3Key.lastIndexOf('/') + 1));
 
-                // Append the object stream to the archiver queue
-                archive.append(s3ObjectStream, { ...rest, name: archiveEntryName });
+                await appendS3Object(s3Client, s3BucketName, s3Key, { ...rest, name: archiveEntryName });
             }
         }
     }
@@ -194,10 +225,9 @@ function s3ArchiveStream(
         return acc;
     }, {});
 
-    // We use then/catch so the caller of `s3ArchiveStream` does not have to await
-    // this function but can directly .pipe the archiver.Archiver stream
-    Promise.all(
-        Object.entries(groupedS3Buckets).map(async ([s3BucketName, archiveEntries]) => {
+    // One bucket after the other, so that across buckets too only one object is open at a time
+    async function appendAllEntries() {
+        for (const [s3BucketName, archiveEntries] of Object.entries(groupedS3Buckets)) {
             // determine the S3 client for the current bucket
             const client = clientOrClients instanceof S3Client ? clientOrClients : clientOrClients[s3BucketName];
 
@@ -205,10 +235,14 @@ function s3ArchiveStream(
                 throw new NoS3ClientProvidedForBucketError(s3BucketName);
             }
 
-            return appendArchiveEntries(client, archiveEntries);
-        }),
-    )
-        // When the Promise.all resolves, we finalize the archive, blocking further appends
+            await appendArchiveEntries(client, archiveEntries);
+        }
+    }
+
+    // We use then/catch so the caller of `s3ArchiveStream` does not have to await
+    // this function but can directly .pipe the archiver.Archiver stream
+    appendAllEntries()
+        // Once every entry is written, we finalize the archive, blocking further appends
         .then(() => archive.finalize())
         .catch((e) => {
             archive.destroy(e);
@@ -217,28 +251,6 @@ function s3ArchiveStream(
 
     // Return the archiver.Archiver stream
     return archive;
-}
-
-/**
- * Archiver consumes its queue one entry at a time, so an object stream opened at append time sits idle until every
- * entry before it is done, and S3 closes idle connections. The GetObject is deferred until archiver first reads.
- *
- * @param {S3Client} s3Client Client used for the deferred GetObject request.
- * @param {S3BucketName} s3BucketName Bucket containing the object.
- * @param {S3Key} s3Key Key of the object to stream.
- * @returns {Readable} A byte stream that requests the object on first read. A failed request or a broken S3 stream
- *     surfaces as an `'error'` event on it.
- */
-function lazyS3ObjectStream(s3Client: S3Client, s3BucketName: S3BucketName, s3Key: S3Key): Readable {
-    async function* readS3Object() {
-        const { Body } = await s3Client.send(new GetObjectCommand({ Bucket: s3BucketName, Key: s3Key }));
-        if (!(Body instanceof Readable)) {
-            throw new Error('S3 Object stream is null or not a Readable stream.');
-        }
-        yield* Body;
-    }
-
-    return Readable.from(readS3Object(), { objectMode: false });
 }
 
 export {

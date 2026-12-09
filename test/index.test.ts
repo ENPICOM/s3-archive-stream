@@ -4,6 +4,7 @@ import type { ArchiverError } from 'archiver';
 import fs from 'fs';
 import http from 'http';
 import type { AddressInfo } from 'net';
+import { Readable } from 'stream';
 import { text } from 'stream/consumers';
 import tar from 'tar-stream';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -12,14 +13,47 @@ import { createMockedFiles } from './mocks3Objects';
 
 let s3MockClient: S3Client;
 
+const manyKeys = Array.from({ length: 20 }, (_, index) => `many/file${index}.txt`);
+
+function mockClient(options: { maxSockets?: number } = {}): S3Client {
+    return new S3Client({
+        forcePathStyle: true,
+        region: 'us-east-1',
+        credentials: { accessKeyId: '', secretAccessKey: '' },
+        endpoint: 'http://localhost:9090',
+        ...(options.maxSockets !== undefined && {
+            requestHandler: { httpAgent: new http.Agent({ keepAlive: true, maxSockets: options.maxSockets }) },
+        }),
+    });
+}
+
+/* An object is open from its request until its body closes */
+function trackOpenObjects(client: S3Client): { open: number; mostOpen: number } {
+    const tracker = { open: 0, mostOpen: 0 };
+    client.middlewareStack.add(
+        (next, context) => async (args) => {
+            if (context.commandName !== 'GetObjectCommand') {
+                return next(args);
+            }
+            tracker.open += 1;
+            tracker.mostOpen = Math.max(tracker.mostOpen, tracker.open);
+            const result = await next(args);
+            const body = (result.output as { Body?: unknown }).Body;
+            if (body instanceof Readable) {
+                body.once('close', () => {
+                    tracker.open -= 1;
+                });
+            }
+            return result;
+        },
+        { step: 'initialize' },
+    );
+    return tracker;
+}
+
 describe('s3-archive-stream tests', async () => {
     beforeAll(async () => {
-        s3MockClient = new S3Client({
-            forcePathStyle: true,
-            region: 'us-east-1',
-            credentials: { accessKeyId: '', secretAccessKey: '' },
-            endpoint: 'http://localhost:9090',
-        });
+        s3MockClient = mockClient();
 
         const mockS3Buckets = {
             ['mocked-bucket-1']: [
@@ -32,6 +66,7 @@ describe('s3-archive-stream tests', async () => {
                 'test_file4.txt',
             ],
             ['mocked-bucket-2']: ['test_file1.txt', 'test_file2.txt', 'test_file3.txt', 'test_file4.txt'],
+            ['mocked-bucket-many']: manyKeys,
         };
 
         await createMockedFiles(s3MockClient, mockS3Buckets);
@@ -331,6 +366,37 @@ describe('s3-archive-stream tests', async () => {
         expect(tarFiles[filesToTar[1].name]).toBe(`${filesToTar[1].s3BucketName}/${filesToTar[1].s3Key}`);
         expect(tarFiles[filesToTar[2].name]).toBe(`${filesToTar[2].s3BucketName}/${filesToTar[2].s3Key}`);
         expect(tarFiles[filesToTar[3].name]).toBe(`${filesToTar[3].s3BucketName}/${filesToTar[3].s3Key}`);
+    });
+
+    it('should keep one object open at a time', async () => {
+        const client = mockClient();
+        const objects = trackOpenObjects(client);
+
+        const archive = s3ArchiveStream(
+            client,
+            manyKeys.map((s3Key) => ({ s3Key, s3BucketName: 'mocked-bucket-many' })),
+        );
+        archive.resume();
+        await new Promise((resolve) => archive.on('end', resolve));
+
+        expect(objects.mostOpen).toBe(1);
+    });
+
+    it('should zip more objects than the client has sockets', async () => {
+        const outputArchiveName = './output_many.zip';
+        const file = fs.createWriteStream(outputArchiveName, 'utf-8');
+
+        const archive = s3ArchiveStream(
+            mockClient({ maxSockets: 2 }),
+            manyKeys.map((s3Key) => ({ s3Key, s3BucketName: 'mocked-bucket-many' })),
+        );
+        await new Promise<void>((resolve) => {
+            archive.pipe(file).addListener('finish', resolve);
+        });
+
+        const zip = new AdmZip(outputArchiveName);
+        expect(zip.getEntries().length).toBe(manyKeys.length);
+        expect(zip.readAsText('file19.txt')).toBe('mocked-bucket-many/many/file19.txt');
     });
 
     it('should error when a file does not exist', async () => {
